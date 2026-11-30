@@ -112,6 +112,14 @@ export function createStore(storage = globalThis.localStorage) {
       return [...groups].map(([track, items]) => ({ track, items })).sort((a, b) => waiting(b) - waiting(a));
     },
 
+    /** Названия других активных закупок, где есть трек с таким же концом (тогда «Ввести номер» не отмечает сам). */
+    listsWithEnding(ending, exceptListId) {
+      const tail = normalizeTrack(ending);
+      if (tail.length < 4) return [];
+      const ids = new Set(active.filter((it) => it.listId !== exceptListId && it.track.endsWith(tail)).map((it) => it.listId));
+      return [...ids].map(titleOf);
+    },
+
     /** Насколько чужой код похож на треки списка: те же буквы в начале (+2), та же длина (+1). */
     shapeScore(code) {
       const norm = normalizeTrack(code);

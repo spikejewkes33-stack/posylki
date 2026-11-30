@@ -645,7 +645,7 @@ async function startScanning(deviceId) {
       zoom.set(zoom.levels[i]).catch(() => {});
     };
   }
-  scan.loop = createScanLoop(video, (codes, now, { weak }) => handleCodes(codes, 'camera', now, weak), { aim: $('.aim') });
+  scan.loop = createScanLoop(video, (codes, now, info) => handleCodes(codes, 'camera', now, info), { aim: $('.aim') });
   scan.loop.start();
   navigator.wakeLock?.request('screen').then((l) => (scan.wakeLock = l)).catch(() => {});
 }
@@ -677,13 +677,14 @@ async function switchCamera() {
 }
 
 // source: 'camera' — кадры камеры через фильтр; 'photo' и 'hand' (номер руками) — срабатывают сразу.
-// weak — кадр «слабого» прохода: засчитывается только точный трек этой закупки, красного нет.
-function handleCodes(codes, source, now = performance.now(), weak = false) {
+// info.weak — кадр «слабого» прохода: засчитывается только точный трек этой закупки, красного нет;
+// info.places — где коды в кадре (для правила «одна наклейка — один трек», scanfilter.js).
+function handleCodes(codes, source, now = performance.now(), { weak = false, places } = {}) {
   if (!scan) return;
   let events;
   if (source === 'camera') {
     const lookup = weak ? (c) => store.exactTrack(c, scan.listId) : (c) => store.lookup(c);
-    events = scan.filter.feed(codes, now, lookup, (c) => store.shapeScore(c), { weak });
+    events = scan.filter.feed(codes, now, lookup, (c) => store.shapeScore(c), { weak, places });
   } else {
     events = codes.map((code) => {
       const track = store.lookup(code);
@@ -694,7 +695,11 @@ function handleCodes(codes, source, now = performance.now(), weak = false) {
   }
   for (const ev of events) showResult(ev, source === 'hand' ? 'hand' : 'scan');
   if (events.length) scan.lastEventAt = now;
-  else if (source === 'camera' && !scan.hinted && now - scan.lastEventAt > HINT_AFTER_MS) {
+  else if (source === 'camera' && !scan.hinted && scan.filter.doubtAt === now) {
+    // Номер читается неуверенно (то так, то с ошибкой): сразу предлагаем ввести цифры.
+    scan.hinted = true;
+    toast('Номер читается неуверенно. Нажми «Ввести номер» — хватит последних 5 цифр', 5000);
+  } else if (source === 'camera' && !scan.hinted && now - scan.lastEventAt > HINT_AFTER_MS) {
     // Кадры идут, а ничего не прочитано: одна подсказка за открытие сканера.
     scan.hinted = true;
     toast(scan.zoom ? 'Не читается? Отодвинь телефон и нажми 2×. Или «Ввести номер» — хватит последних цифр'
@@ -778,7 +783,12 @@ function openManual() {
     const q = input.value.trim();
     if (!q) return;
     draw();
-    if (groups.length === 1) return pick(groups[0].track);
+    const elsewhere = store.listsWithEnding(q, listId);
+    if (groups.length === 1 && !elsewhere.length) return pick(groups[0].track);
+    if (groups.length && elsewhere.length) {
+      note.textContent = `Такие же последние цифры есть в закупке «${elsewhere.join('», «')}». Сверь трек с наклейкой и нажми посылку, если это она.`;
+      return;
+    }
     if (groups.length > 1) {
       note.textContent = 'Подходят несколько — нажми нужную.';
       return;

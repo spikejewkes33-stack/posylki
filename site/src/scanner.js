@@ -123,7 +123,7 @@ function aimRect(video, aim) {
 }
 
 /**
- * Цикл распознавания: кадр → проход → onCodes(codes, now, { weak }). Следующий кадр — когда прошлый разобран.
+ * Цикл распознавания: кадр → проход → onCodes(codes, now, { weak, places }). Следующий кадр — когда прошлый разобран.
  * Проходы идут по кругу (scanpasses.js). weak = true: коды «слабого» прохода, засчитывать только точное
  * совпадение с треком и не показывать по ним «нет в списке». aim — элемент рамки прицела (необязательно).
  */
@@ -157,8 +157,8 @@ export function createScanLoop(video, onCodes, { aim } = {}) {
         frame = { full: grab(0, 0, w, h, Math.round(w * k), Math.round(h * k)) };
       }
       try {
-        const { codes, strict } = await runPass(read, rect ? pass : { region: 'full' }, frame);
-        if (running) onCodes(codes, performance.now(), { weak: !strict });
+        const { codes, strict, places } = await runPass(read, rect ? pass : { region: 'full' }, frame);
+        if (running) onCodes(codes, performance.now(), { weak: !strict, places });
       } catch (err) {
         console.error('Ошибка распознавания', err);
       }

@@ -96,17 +96,60 @@ function gaussBlur(img, w, h, sigma) {
  */
 // jitter — следующий кадр того же видео: та же наклейка и порча (тот же rand), рука сдвинулась на dx, dy px
 // и повернулась на dAngle°, свой шум датчика (noise — отдельный генератор).
-export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {}) {
+// neighbor (необязательно) — вторая наклейка рядом (другая коробка того же продавца):
+//   { label, p — своя порча (мятость, складка, блик, контраст; размер модуля, наклон и размытие — как у первой),
+//     seed — генератор её порчи (одинаковый во всех кадрах), gap — расстояние между центрами больших кодов
+//     в длинах кода, side — с какой стороны (-1 / 1) }.
+//   Обе наклейки лежат в ряд вдоль оси кода, середина пары — там, где без соседа была бы первая наклейка.
+//   Если пара не влезает в ширину кадра, gap уменьшается (не меньше 1,2). Итог — в поле neighborGap ответа.
+export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {}, neighbor = null) {
   const w = 1080 * scale;
   const h = 1920 * scale;
   const m = p.module * scale; // px на модуль
   const a = ((p.angle + (jitter.dAngle || 0)) * Math.PI) / 180;
-  const cos = Math.cos(a);
-  const sin = Math.sin(a);
   // Центр наклейки — в рамке прицела (22–48 % высоты экрана), чуть со сдвигом.
-  const cx = w * (0.5 + (rand() - 0.5) * 0.1) + (jitter.dx || 0) * scale;
+  const cx0 = w * (0.5 + (rand() - 0.5) * 0.1);
+  const cx = cx0 + (jitter.dx || 0) * scale;
   const cy = h * (0.35 + (rand() - 0.5) * 0.06) + (jitter.dy || 0) * scale;
   const noiseRand = jitter.noise || rand;
+  const look = labelLook(label, p, rand);
+  const bag = 0.12 + rand() * 0.08;
+
+  const img = new Float32Array(w * h);
+  img.fill(bag);
+  let neighborGap;
+  if (!neighbor) {
+    paintLabel(img, w, h, band, scale, label, p, look, m, a, cx, cy, bag);
+  } else {
+    const L = (label.W - 40) * m; // длина большого кода в px
+    const base = (p.angle * Math.PI) / 180;
+    const room = Math.min(cx0, w - cx0) - 40 * scale; // от середины пары до края кадра с запасом
+    const most = (2 * room) / Math.max(Math.abs(Math.cos(base)), 0.3) - L;
+    const D = Math.max(1.2 * L, Math.min(neighbor.gap * L, most));
+    neighborGap = D / L;
+    const ox = (neighbor.side * D * Math.cos(a)) / 2;
+    const oy = (neighbor.side * D * Math.sin(a)) / 2;
+    paintLabel(img, w, h, band, scale, label, p, look, m, a, cx - ox, cy - oy, bag);
+    // Сосед рисуется поверх: вне его наклейки остаётся то, что уже нарисовано.
+    const nLook = labelLook(neighbor.label, neighbor.p, rng(neighbor.seed));
+    paintLabel(img, w, h, band, scale, neighbor.label, neighbor.p, nLook, m, a, cx + ox, cy + oy, null);
+  }
+  const blurred = gaussBlur(img, w, h, p.blur * scale);
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    // Шум датчика (приблизительно нормальный) и насыщение.
+    const n = (noiseRand() + noiseRand() + noiseRand() - 1.5) * p.noise;
+    const g = Math.round(Math.min(1, Math.max(0, blurred[i] + n)) * 255);
+    out[i * 4] = g;
+    out[i * 4 + 1] = g;
+    out[i * 4 + 2] = g;
+    out[i * 4 + 3] = 255;
+  }
+  return neighbor ? { data: out, width: w, height: h, neighborGap } : { data: out, width: w, height: h };
+}
+
+// Порча одной наклейки, которая не меняется от кадра к кадру (порядок rand — как был в renderFrame).
+function labelLook(label, p, rand) {
   // Мятость: несколько синусоид смещения по u (меняют ширину модулей вдоль строки и изгибают штрихи).
   const waves = Array.from({ length: 4 }, () => ({
     fu: (0.02 + rand() * 0.08) * Math.PI * 2 / 6,
@@ -119,17 +162,23 @@ export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {
   const glareX = label.W * (0.2 + rand() * 0.6);
   const glareTilt = (rand() - 0.5) * 1.2;
   const glareWidth = 6 + rand() * 14;
-  const bag = 0.12 + rand() * 0.08;
+  return { waves, foldV, foldAngle, glareX, glareTilt, glareWidth };
+}
 
-  const img = new Float32Array(w * h);
+// Рисует наклейку с центром (cx, cy) в img (яркость 0..1). under — яркость вне наклейки;
+// null — оставить то, что уже нарисовано в этом пикселе (для второй наклейки поверх первой).
+function paintLabel(img, w, h, band, scale, label, p, look, m, a, cx, cy, under) {
+  const { waves, foldV, foldAngle, glareX, glareTilt, glareWidth } = look;
+  const cos = Math.cos(a);
+  const sin = Math.sin(a);
   const ss = scale === 1 ? 3 : 2; // подвыборка внутри пикселя
-  img.fill(bag);
   for (let y = Math.floor(h * band[0]); y < Math.ceil(h * band[1]); y++) {
     for (let x = 0; x < w; x++) {
       // Далеко от наклейки — просто пакет (так быстрее).
       const ux = (cos * (x - cx) + sin * (y - cy)) / m;
       const vy = (-sin * (x - cx) + cos * (y - cy)) / m;
       if (Math.abs(ux) > label.W / 2 + 8 || Math.abs(vy) > label.H / 2 + 8) continue;
+      const bg = under === null ? img[y * w + x] : under;
       let acc = 0;
       for (let sy = 0; sy < ss; sy++) {
         for (let sx = 0; sx < ss; sx++) {
@@ -147,7 +196,7 @@ export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {
           }
           const val = label.at(u, v);
           if (val === null) {
-            acc += bag;
+            acc += bg;
             continue;
           }
           let lum = 0.5 + (val - 0.5) * p.contrast;
@@ -161,18 +210,6 @@ export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {
       img[y * w + x] = acc / (ss * ss);
     }
   }
-  const blurred = gaussBlur(img, w, h, p.blur * scale);
-  const out = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    // Шум датчика (приблизительно нормальный) и насыщение.
-    const n = (noiseRand() + noiseRand() + noiseRand() - 1.5) * p.noise;
-    const g = Math.round(Math.min(1, Math.max(0, blurred[i] + n)) * 255);
-    out[i * 4] = g;
-    out[i * 4 + 1] = g;
-    out[i * 4 + 2] = g;
-    out[i * 4 + 3] = 255;
-  }
-  return { data: out, width: w, height: h };
 }
 
 // Плохие условия по отдельности и вместе. Значения — диапазоны [от, до].
