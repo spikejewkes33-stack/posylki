@@ -352,3 +352,11 @@ dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 .flash.other { background: #7a3db8; }
 .item.log-other .dot { background: #7a3db8; border-color: #7a3db8; }
 .item.log-other .name { color: #7a3db8; }
+
+/* «Ввести номер» в сканере: последние цифры трека */
+.manual input { width: 100%; border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: var(--card); color: var(--text); font-size: 22px; }
+.manual .link { display: inline; padding: 0; margin: 0; }
+.manual .pick { flex-direction: column; align-items: flex-start; text-align: left; gap: 2px; font-weight: 400; width: 100%; margin: 0 0 6px; }
+.manual .pick .mono { font-size: 17px; }
+.manual .pick b { font-size: 19px; }
+#code-found { max-height: 40vh; overflow: auto; }

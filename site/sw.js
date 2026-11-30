@@ -1,6 +1,6 @@
 // Работа без интернета: все файлы приложения лежат в кэше телефона.
 // Открывается из кэша сразу, а в фоне проверяется новая версия (появится при следующем запуске).
-const CACHE = 'parcel-scanner-v6';
+const CACHE = 'parcel-scanner-v7';
 const FILES = [
   './',
   'index.html',
@@ -22,6 +22,7 @@ const FILES = [
   'src/store.js',
   'src/report.js',
   'src/scanner.js',
+  'src/scanpasses.js',
   'src/feedback.js',
   'src/files.js',
   'src/dates.js',

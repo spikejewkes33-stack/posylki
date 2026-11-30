@@ -26,12 +26,12 @@ const today = () => {
 };
 const purchaseHash = (id) => `#/purchase/${encodeURIComponent(id)}`;
 
-function toast(text) {
+function toast(text, ms = 2200) {
   const el = document.createElement('div');
   el.className = 'toast';
   el.textContent = text;
   document.body.append(el);
-  setTimeout(() => el.remove(), 2200);
+  setTimeout(() => el.remove(), ms);
 }
 
 async function copyText(text, done = 'Скопировано') {
@@ -584,7 +584,10 @@ function renderScan(listId) {
       <div class="flash" id="flash"></div>
     </section>`;
   document.body.classList.add('dark');
-  scan = { listId: p.id, stream: null, loop: null, filter: new ScanFilter(), session: { found: 0, unknown: 0, repeat: 0 }, torchOn: false };
+  scan = {
+    listId: p.id, stream: null, loop: null, filter: new ScanFilter(), session: { found: 0, unknown: 0, repeat: 0 }, torchOn: false,
+    lastEventAt: performance.now(), hinted: false, zoom: false,
+  };
 
   $('#done').onclick = () => go(`#/report/${encodeURIComponent(p.id)}`);
   $('#sound').onclick = (e) => {
@@ -592,16 +595,16 @@ function renderScan(listId) {
     e.target.textContent = soundOn() ? '🔊' : '🔇';
     unlockAudio();
   };
-  $('#manual').onclick = () => {
-    const code = prompt('Трек-номер с коробки');
-    if (code?.trim()) handleCodes([code.trim()], true);
-  };
+  $('#manual').onclick = openManual;
   $('#photo').onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
-    const codes = await decodeImage(f).catch(() => []);
+    const { strict, weak } = await decodeImage(f).catch(() => ({ strict: [], weak: [] }));
+    // Со «слабых» проходов берём только точные треки этой закупки.
+    const sure = weak.filter((c) => store.exactTrack(c, scan.listId));
+    const codes = [...new Set([...strict, ...sure])];
     if (!codes.length) toast('На фото штрихкод не найден');
-    else handleCodes(codes, true);
+    else handleCodes(codes, 'photo');
     e.target.value = '';
   };
   $('#cam').onclick = switchCamera;
@@ -630,6 +633,7 @@ async function startScanning(deviceId) {
   }
   const zoom = zoomControl(scan.stream);
   const zoomBtn = $('#zoom');
+  scan.zoom = Boolean(zoom);
   if (zoom && zoomBtn) {
     let i = 0;
     zoomBtn.hidden = false;
@@ -639,7 +643,7 @@ async function startScanning(deviceId) {
       zoom.set(zoom.levels[i]).catch(() => {});
     };
   }
-  scan.loop = createScanLoop(video, (codes, now) => handleCodes(codes, false, now));
+  scan.loop = createScanLoop(video, (codes, now, { weak }) => handleCodes(codes, 'camera', now, weak), { aim: $('.aim') });
   scan.loop.start();
   navigator.wakeLock?.request('screen').then((l) => (scan.wakeLock = l)).catch(() => {});
 }
@@ -670,16 +674,99 @@ async function switchCamera() {
   sheet.showModal();
 }
 
-// manual = введено руками или с фото: срабатывает сразу, без фильтра кадров.
-function handleCodes(codes, manual, now = performance.now()) {
+// source: 'camera' — кадры камеры через фильтр; 'photo' и 'hand' (номер руками) — срабатывают сразу.
+// weak — кадр «слабого» прохода: засчитывается только точный трек этой закупки, красного нет.
+function handleCodes(codes, source, now = performance.now(), weak = false) {
   if (!scan) return;
-  const events = manual
-    ? codes.map((code) => {
-        const track = store.lookup(code);
-        return track ? { type: 'match', code, track } : { type: 'unknown', code };
-      })
-    : scan.filter.feed(codes, now, (c) => store.lookup(c), (c) => store.shapeScore(c));
-  for (const ev of events) showResult(ev);
+  let events;
+  if (source === 'camera') {
+    const lookup = weak ? (c) => store.exactTrack(c, scan.listId) : (c) => store.lookup(c);
+    events = scan.filter.feed(codes, now, lookup, (c) => store.shapeScore(c), { weak });
+  } else {
+    events = codes.map((code) => {
+      const track = store.lookup(code);
+      return track ? { type: 'match', code, track } : { type: 'unknown', code };
+    });
+    // С фото: если трек нашёлся, остальные коды той же наклейки (номер заказа и т. п.) не красные.
+    if (events.some((e) => e.type === 'match')) events = events.filter((e) => e.type === 'match');
+  }
+  for (const ev of events) showResult(ev, source === 'hand' ? 'hand' : 'scan');
+  if (events.length) scan.lastEventAt = now;
+  else if (source === 'camera' && !scan.hinted && now - scan.lastEventAt > HINT_AFTER_MS) {
+    // Кадры идут, а ничего не прочитано: одна подсказка за открытие сканера.
+    scan.hinted = true;
+    toast(scan.zoom ? 'Не читается? Отодвинь телефон и нажми 2×. Или «Ввести номер» — хватит последних цифр'
+      : 'Не читается? Отодвинь телефон чуть дальше. Или «Ввести номер» — хватит последних цифр', 5000);
+  }
+}
+
+const HINT_AFTER_MS = 6000;
+
+// «Ввести номер»: хватит последних 4–5 цифр трека. Подходящие посылки этой закупки — кнопками,
+// одна подходящая отмечается сразу по «Отметить». Номер целиком работает, как раньше.
+function openManual() {
+  if (!scan) return;
+  const listId = scan.listId;
+  sheet.innerHTML = `
+    <form method="dialog" class="sheet manual">
+      <p><b>Номер с коробки</b></p>
+      <input id="code-in" class="mono" inputmode="numeric" autocomplete="off" autocapitalize="characters" spellcheck="false"
+        placeholder="последние 4–5 цифр">
+      <p class="hint small" id="code-note">Хватит последних 4–5 цифр трека. <button type="button" class="link" id="code-abc">Есть буквы?</button></p>
+      <div id="code-found"></div>
+      <button class="primary" id="code-ok">Отметить</button>
+      <button class="btn" value="">Отмена</button>
+    </form>`;
+  const input = sheet.querySelector('#code-in');
+  const found = sheet.querySelector('#code-found');
+  const note = sheet.querySelector('#code-note');
+  let groups = [];
+
+  const tail = (track, q) => `${esc(track.slice(0, track.length - q.length))}<b>${esc(track.slice(-q.length))}</b>`;
+  function draw() {
+    const q = input.value.trim().toUpperCase().replace(/\s/g, '');
+    groups = store.findByEnding(q, listId);
+    found.innerHTML = groups.map((g, i) => {
+      const done = g.items.every((it) => it.arrivedAt);
+      const what = g.items.map((it) => `${itemTitle(it)}${it.recipient ? ` · ${esc(it.recipient)}` : ''}`).join('<br>');
+      return `<button type="button" class="btn pick" data-i="${i}"><span class="mono">${tail(g.track, q)}</span>
+        <small>${what}${done ? '<br>уже отмечен' : ''}</small></button>`;
+    }).join('');
+  }
+  function pick(track) {
+    sheet.onclose = null;
+    sheet.close();
+    handleCodes([track], 'hand');
+  }
+  input.oninput = draw;
+  found.onclick = (e) => {
+    const b = e.target.closest('[data-i]');
+    if (b) pick(groups[Number(b.dataset.i)].track);
+  };
+  sheet.querySelector('#code-abc').onclick = () => {
+    input.setAttribute('inputmode', 'text');
+    input.placeholder = 'трек целиком';
+    input.blur();
+    input.focus();
+  };
+  sheet.querySelector('#code-ok').onclick = (e) => {
+    e.preventDefault();
+    const q = input.value.trim();
+    if (!q) return;
+    draw();
+    if (groups.length === 1) return pick(groups[0].track);
+    if (groups.length > 1) {
+      note.textContent = 'Подходят несколько — нажми нужную.';
+      return;
+    }
+    // Не похоже на конец трека этой закупки: номер целиком, как раньше (в т. ч. «нет в списке»).
+    if (q.replace(/\s/g, '').length >= 8) return pick(q);
+    note.textContent = 'В этой закупке такого конца трека нет. Проверь цифры или введи номер целиком.';
+  };
+  sheet.onclose = null;
+  sheet.returnValue = '';
+  sheet.showModal();
+  input.focus();
 }
 
 // Что в посылке: один товар или явный список, если под треком несколько товаров.
@@ -692,11 +779,11 @@ function resultItems(items) {
     <ul class="result-items">${items.map(each).join('')}</ul>${whoLine}`;
 }
 
-function showResult(ev) {
+function showResult(ev, by = 'scan') {
   let kind;
   let html;
   if (ev.type === 'match') {
-    const { result, items, lists } = store.markByTrack(ev.track, ev.code, Date.now(), scan.listId);
+    const { result, items, lists } = store.markByTrack(ev.track, ev.code, Date.now(), scan.listId, by);
     kind = result;
     const first = items[0];
     const from = result === 'other' ? `<p class="result-name">Из закупки «${lists.map(esc).join('», «')}»</p>` : '';

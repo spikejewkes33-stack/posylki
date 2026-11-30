@@ -89,6 +89,29 @@ export function createStore(storage = globalThis.localStorage) {
       return findTrackInCode(code, index)?.track ?? null;
     },
 
+    /** Трек закупки listId, если код точно равен ему, иначе null (для «слабого» чтения сканера). */
+    exactTrack(code, listId) {
+      const norm = normalizeTrack(code);
+      return (index.get(norm) || []).some((i) => active[i].listId === listId) ? norm : null;
+    },
+
+    /**
+     * Позиции закупки listId, у которых трек кончается на эти цифры (ввод «последних цифр» вручную).
+     * Возвращает группы по треку: [{ track, items }], сначала неприехавшие.
+     */
+    findByEnding(ending, listId) {
+      const tail = normalizeTrack(ending);
+      if (tail.length < 4) return [];
+      const groups = new Map();
+      for (const it of state.items) {
+        if (it.listId !== listId || !it.track.endsWith(tail)) continue;
+        if (!groups.has(it.track)) groups.set(it.track, []);
+        groups.get(it.track).push(it);
+      }
+      const waiting = (g) => g.items.some((it) => !it.arrivedAt);
+      return [...groups].map(([track, items]) => ({ track, items })).sort((a, b) => waiting(b) - waiting(a));
+    },
+
     /** Насколько чужой код похож на треки списка: те же буквы в начале (+2), та же длина (+1). */
     shapeScore(code) {
       const norm = normalizeTrack(code);
@@ -139,8 +162,9 @@ export function createStore(storage = globalThis.localStorage) {
      * Отмечает позиции с этим треком: в закупке listId или (без listId) во всех активных.
      * Возвращает 'found' или 'repeat' и сами позиции. Если трек есть только в другой активной закупке,
      * ничего не отмечает и возвращает 'other', позиции той закупки и её название.
+     * by — как отмечено: 'scan' (сканер, фото) или 'hand' (номер введён руками).
      */
-    markByTrack(track, code, now = Date.now(), listId = null) {
+    markByTrack(track, code, now = Date.now(), listId = null, by = 'scan') {
       const all = (index.get(track) || []).map((i) => active[i]);
       const items = listId ? all.filter((it) => it.listId === listId) : all;
       const where = listId ? { listId } : {};
@@ -153,7 +177,7 @@ export function createStore(storage = globalThis.localStorage) {
       const fresh = items.filter((it) => !it.arrivedAt);
       fresh.forEach((it) => {
         it.arrivedAt = now;
-        it.arrivedBy = 'scan';
+        it.arrivedBy = by;
       });
       const result = fresh.length ? 'found' : 'repeat';
       state.log.push({ at: now, code, track, result, ...where });
