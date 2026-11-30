@@ -75,15 +75,43 @@ test('фильтр: слабый проход даёт только совпад
   const lookup = (c) => (c === 'YT1111111111111' ? c : null);
   // Чужой похожий на трек код только в слабых кадрах: красного нет даже через секунды.
   for (let t = 0; t <= 3000; t += 100) assert.deepEqual(f.feed(['YT9999999999999'], t, lookup, () => 0, { weak: true }), []);
-  // Свой трек в слабом кадре — зелёный.
-  assert.deepEqual(f.feed(['YT1111111111111'], 3100, lookup, () => 0, { weak: true }), [{ type: 'match', code: 'YT1111111111111', track: 'YT1111111111111' }]);
+  // Свой трек в двух слабых кадрах — зелёный.
+  assert.deepEqual(f.feed(['YT1111111111111'], 3100, lookup, () => 0, { weak: true }), []);
+  assert.deepEqual(f.feed(['YT1111111111111'], 3500, lookup, () => 0, { weak: true }), [{ type: 'match', code: 'YT1111111111111', track: 'YT1111111111111' }]);
 });
 
-test('фильтр: номер заказа, замеченный строгим проходом, глушится, когда слабый проход прочитал трек', () => {
+test('фильтр: слабое чтение в одном кадре не засчитывается, в двух — засчитывается', () => {
+  const lookup = (c) => (/^YT\d{13}$/.test(c) ? c : null); // любой YT-код — трек закупки (худший случай)
+  const weak = { weak: true };
+  // Ложный код один раз между верными: события нет.
+  const f = new ScanFilter();
+  assert.deepEqual(f.feed(['YT4920679225750'], 0, lookup, () => 0, weak), []);
+  assert.deepEqual(f.feed([], 100, lookup, () => 0, weak), []);
+  assert.deepEqual(f.feed(['YT7920679085750'], 200, lookup, () => 0, weak), []);
+  assert.deepEqual(f.feed(['YT7920679085750'], 600, lookup, () => 0, weak).map((e) => e.track), ['YT7920679085750']);
+  for (let t = 700; t < 5000; t += 100) assert.deepEqual(f.feed([], t, lookup, () => 0, weak), []);
+  // Тот же код дважды, но дальше окна (1,5 с и 10 кадров) — не подтверждён; потом ещё раз быстро — подтверждён.
+  const g = new ScanFilter();
+  assert.deepEqual(g.feed(['YT4920679225750'], 0, lookup, () => 0, weak), []);
+  for (let t = 100; t <= 1900; t += 100) g.feed([], t, lookup, () => 0, weak);
+  assert.deepEqual(g.feed(['YT4920679225750'], 2000, lookup, () => 0, weak), []);
+  assert.equal(g.feed(['YT4920679225750'], 2400, lookup, () => 0, weak).length, 1);
+  // Медленный телефон: кадр раз в 0,8 с, второе чтение через 4 кадра (3,2 с) — подтверждено.
+  const k = new ScanFilter();
+  assert.deepEqual(k.feed(['YT7920679085750'], 0, lookup, () => 0, weak), []);
+  for (const t of [800, 1600, 2400]) k.feed([], t, lookup, () => 0, weak);
+  assert.equal(k.feed(['YT7920679085750'], 3200, lookup, () => 0, weak).length, 1);
+  // Строгое чтение срабатывает с первого кадра, как раньше.
+  const h = new ScanFilter();
+  assert.equal(h.feed(['YT1111111111111'], 0, lookup).length, 1);
+});
+
+test('фильтр: номер заказа, замеченный строгим проходом, глушится, когда слабый проход подтвердил трек', () => {
   const f = new ScanFilter({ holdMs: 1500, unknownDelayMs: 700 });
   const lookup = (c) => (c === 'YT1111111111111' ? c : null);
   assert.deepEqual(f.feed(['6012345678901234567'], 0, lookup), []); // строгий: только номер заказа
-  const ev = f.feed(['YT1111111111111', '6012345678901234567'], 200, lookup, () => 0, { weak: true });
+  assert.deepEqual(f.feed(['YT1111111111111', '6012345678901234567'], 200, lookup, () => 0, { weak: true }), []);
+  const ev = f.feed(['YT1111111111111', '6012345678901234567'], 400, lookup, () => 0, { weak: true });
   assert.deepEqual(ev.map((e) => e.type), ['match']);
   assert.deepEqual(f.feed(['6012345678901234567'], 1000, lookup), []); // строгий снова: красного нет
 });

@@ -1,101 +1,84 @@
-// Стенд: сколько испорченных штрихкодов читает сканер «как было» и «как стало».
-// Запуск: node tests/bench/run.mjs [кадров на условие] [seed] [--4k] [--all]
-//   --4k  ещё и кадр камеры 3840×2160 (полоса прицела в полном разрешении)
-//   --all  каждый проход по отдельности (для подбора проходов)
+// Стенд: сколько испорченных штрихкодов читает сканер «как было» и «как стало», и сколько ложных чтений.
+// Запуск: node tests/bench/run.mjs [наклеек на условие] [seed] [--4k] [--frames=10]
+//   --4k  полоса прицела с камеры 3840×2160 (дольше)
+//
+// Каждая наклейка — короткое «видео»: FRAMES кадров, рука чуть двигается, у каждого кадра свой шум.
+// Кадр i разбирается проходом PASSES[i % 5], как в приложении, и идёт в ScanFilter, как в приложении.
+// Ложное чтение — событие с другим треком формата YT + 13 цифр. Худший случай: считаем, что любой такой
+// код есть в закупке (у одного продавца треки часто идут подряд), то есть точное совпадение его не отсекает.
 import { readBarcodes } from 'zxing-wasm';
 import { rng, fakeTrack, makeLabel, renderFrame, CONDITIONS, pick } from './scene.mjs';
-import { PASSES, STRICT_OPTIONS, runPass, straighten } from '../../site/src/scanpasses.js';
+import { PASSES, STRICT_OPTIONS, runPass } from '../../site/src/scanpasses.js';
+import { ScanFilter } from '../../site/src/scanfilter.js';
 
 const args = process.argv.slice(2);
 const N = Number(args[0] || 12);
 const SEED = Number(args[1] || 7);
 const K4 = args.includes('--4k');
-const ALL = args.includes('--all');
+const FRAMES = Number(args.find((a) => a.startsWith('--frames='))?.slice(9) || 10); // 10 — два круга проходов, 0,8 с
+const FRAME_MS = 80; // ~12 кадров в секунду
 
 // Полоса кадра вокруг рамки прицела (22–48 % экрана) с запасом — как в scanner.js.
-export const BAND = [0.15, 0.55];
-
-function crop(img, band) {
-  const y0 = Math.floor(img.height * band[0]);
-  const y1 = Math.ceil(img.height * band[1]);
+const BAND = [0.15, 0.55];
+const crop = (img) => {
+  const y0 = Math.floor(img.height * BAND[0]);
+  const y1 = Math.ceil(img.height * BAND[1]);
   return { data: img.data.slice(y0 * img.width * 4, y1 * img.width * 4), width: img.width, height: y1 - y0 };
-}
-
-const WEAK = { formats: ['Code128'], tryHarder: true, tryRotate: false, tryInvert: false, tryDownscale: false, minLineCount: 1, maxNumberOfSymbols: 8 };
-const SINGLE = [];
-if (ALL) {
-  for (const angle of [0, 12, -12, 25, -25, 40, -40]) {
-    for (const along of [1, 3, 5]) SINGLE.push({ name: `угол ${angle}, вдоль ${along}`, angle, along });
-  }
-}
+};
+const YT = /^YT\d{13}$/;
+const anyTrack = (c) => (YT.test(c) ? c : null);
 
 const rand = rng(SEED);
+const cols = ['было', 'стало без подтверждения', 'стало'];
 const rows = [];
-const time = { old: 0, cycle: 0, cycle4k: 0 };
-let frames = 0;
-let wrongTotal = 0;
-const passTime = [];
+const total = Object.fromEntries(cols.map((c) => [c, { ok: 0, bad: 0 }]));
+let samples = 0;
 for (const [name, cond] of Object.entries(CONDITIONS)) {
-  const got = { old: 0, cycle: 0, cycle4k: 0 };
-  for (const s of SINGLE) got[s.name] = 0;
+  const got = Object.fromEntries(cols.map((c) => [c, { ok: 0, bad: 0 }]));
   for (let i = 0; i < N; i++) {
     const track = fakeTrack(rand);
     const label = await makeLabel(track, rand);
     const p = pick(cond, rand);
     const seed = Math.floor(rand() * 1e9);
-    const full = renderFrame(label, p, rng(seed));
-    const frame = { full, aim: crop(full, BAND) };
-    const ok = (codes) => codes.includes(track);
-    const wrong = (codes) => codes.filter((c) => /^YT\d{13}$/.test(c) && c !== track);
-
-    let t0 = performance.now();
-    const old = (await readBarcodes(full, STRICT_OPTIONS)).filter((r) => r.isValid).map((r) => r.text);
-    time.old += performance.now() - t0;
-    if (ok(old)) got.old++;
-
-    // Круг проходов: как несколько кадров подряд одной и той же наклейки.
-    t0 = performance.now();
-    let hit = false;
-    for (const [pi, pass] of PASSES.entries()) {
-      const tp = performance.now();
-      const { codes } = await runPass(readBarcodes, pass, frame);
-      passTime[pi] = (passTime[pi] || 0) + performance.now() - tp;
-      if (wrong(codes).length) {
-        wrongTotal++;
-        console.log('ЛОЖНОЕ', name, pass, wrong(codes), track);
+    const hand = rng(seed + 1);
+    let dx = 0;
+    let dy = 0;
+    const res = { 'было': new Set(), 'стало без подтверждения': new Set(), 'стало': new Set() };
+    const filter = new ScanFilter();
+    for (let f = 0; f < FRAMES; f++) {
+      dx += (hand() - 0.5) * 4;
+      dy += (hand() - 0.5) * 4;
+      const jitter = { dx, dy, dAngle: (hand() - 0.5) * 1, noise: rng(seed + 100 + f) };
+      const full = renderFrame(label, p, rng(seed), 1, [0, 1], jitter);
+      const aim = K4 ? crop(renderFrame(label, p, rng(seed), 2, BAND, jitter)) : crop(full);
+      // Было: каждый кадр — строгое чтение всего кадра.
+      (await readBarcodes(full, STRICT_OPTIONS)).filter((r) => r.isValid).forEach((r) => res['было'].add(r.text));
+      // Стало: проход по кругу.
+      const { codes, strict } = await runPass(readBarcodes, PASSES[f % PASSES.length], { full, aim });
+      codes.forEach((c) => res['стало без подтверждения'].add(c));
+      for (const ev of filter.feed(codes, f * FRAME_MS, anyTrack, () => 0, { weak: !strict })) {
+        if (ev.type === 'match') res['стало'].add(ev.track);
       }
-      if (ok(codes)) hit = true;
     }
-    time.cycle += (performance.now() - t0) / PASSES.length;
-    if (hit) got.cycle++;
-
-    if (K4) {
-      const big = { full, aim: crop(renderFrame(label, p, rng(seed), 2, BAND), BAND) };
-      t0 = performance.now();
-      let hit4 = false;
-      for (const pass of PASSES) if (ok((await runPass(readBarcodes, pass, big)).codes)) hit4 = true;
-      time.cycle4k += (performance.now() - t0) / PASSES.length;
-      if (hit4) got.cycle4k++;
+    for (const c of cols) {
+      if (res[c].has(track)) got[c].ok++;
+      const wrong = [...res[c]].filter((x) => YT.test(x) && x !== track);
+      if (wrong.length) {
+        got[c].bad++;
+        console.log(`ЛОЖНОЕ (${c}) ${name}: ${track} → ${wrong.join(', ')}`);
+      }
     }
-    for (const s of SINGLE) {
-      const res = await readBarcodes(straighten(frame.aim, s.angle, s.along), WEAK);
-      if (res.some((r) => r.isValid && r.text === track)) got[s.name]++;
-    }
-    frames++;
+    samples++;
   }
   rows.push([name, got]);
+  for (const c of cols) {
+    total[c].ok += got[c].ok;
+    total[c].bad += got[c].bad;
+  }
   process.stderr.write(`${name} готово\n`);
 }
 
-const cols = [['old', 'было'], ['cycle', 'стало'], ...(K4 ? [['cycle4k', 'стало + камера 4K']] : []), ...SINGLE.map((s) => [s.name, s.name])];
-console.log(`Кадров на условие: ${N}, seed ${SEED}. Кадр камеры 1080×1920, наклейка в рамке прицела.\n`);
-console.log(['условие', ...cols.map((c) => c[1])].join(' | '));
-const sum = {};
-for (const [name, got] of rows) {
-  console.log([name, ...cols.map(([k]) => `${got[k]}/${N}`)].join(' | '));
-  for (const [k] of cols) sum[k] = (sum[k] || 0) + got[k];
-}
-console.log(['ИТОГО', ...cols.map(([k]) => `${sum[k]}/${frames} (${Math.round((100 * sum[k]) / frames)}%)`)].join(' | '));
-console.log(`мс на кадр (этот ПК, node): было ${(time.old / frames).toFixed(0)}, стало ${(time.cycle / frames).toFixed(0)}${K4 ? `, 4K ${(time.cycle4k / frames).toFixed(0)}` : ''}`);
-console.log(`мс по проходам: ${PASSES.map((p, i) => `${p.region}${p.angle !== undefined ? ` ${p.angle}°` : ''} ${(passTime[i] / frames).toFixed(0)}`).join(', ')}`);
-console.log(`Ложных чтений (другой трек вместо нужного): ${wrongTotal}`);
+console.log(`\nSeed ${SEED}, ${N} наклеек на условие, видео по ${FRAMES} кадров${K4 ? ', камера 4K' : ', камера 1080×1920'}.`);
+console.log(['условие', ...cols].join(' | '));
+for (const [name, got] of rows) console.log([name, ...cols.map((c) => `${got[c].ok}/${N}${got[c].bad ? ` (ложных ${got[c].bad})` : ''}`)].join(' | '));
+console.log(['ИТОГО', ...cols.map((c) => `${total[c].ok}/${samples} (${Math.round((100 * total[c].ok) / samples)}%), ложных ${total[c].bad}`)].join(' | '));

@@ -600,12 +600,14 @@ function renderScan(listId) {
     const f = e.target.files[0];
     if (!f) return;
     const { strict, weak } = await decodeImage(f).catch(() => ({ strict: [], weak: [] }));
-    // Со «слабых» проходов берём только точные треки этой закупки.
-    const sure = weak.filter((c) => store.exactTrack(c, scan.listId));
-    const codes = [...new Set([...strict, ...sure])];
-    if (!codes.length) toast('На фото штрихкод не найден');
-    else handleCodes(codes, 'photo');
     e.target.value = '';
+    if (strict.some((c) => store.lookup(c))) return handleCodes(strict, 'photo');
+    // Строгое чтение трека не нашло. Слабое (точный трек этой закупки) с одного фото не подтвердить
+    // вторым кадром, поэтому спрашиваем: «Это она?».
+    const guess = [...new Set(weak.map((c) => store.exactTrack(c, scan.listId)).filter(Boolean))];
+    if (guess.length) return askPhoto(guess, strict);
+    if (strict.length) handleCodes(strict, 'photo');
+    else toast('На фото штрихкод не найден');
   };
   $('#cam').onclick = switchCamera;
   startScanning();
@@ -701,6 +703,28 @@ function handleCodes(codes, source, now = performance.now(), weak = false) {
 }
 
 const HINT_AFTER_MS = 6000;
+
+// Фото прочитано только «слабым» проходом: показываем найденную посылку, отмечаем после «Да».
+// Если не она — то, что прочитано строго (например, чужой трек), обрабатывается как раньше.
+function askPhoto(tracks, strict) {
+  const groups = tracks.map((track) => ({ track, items: store.state.items.filter((it) => it.listId === scan.listId && it.track === track) }));
+  sheet.innerHTML = `
+    <form method="dialog" class="sheet manual">
+      <p><b>На фото похоже на эту посылку. Это она?</b></p>
+      <p class="hint small">Сверь последние цифры с наклейкой.</p>
+      ${groups.map((g, i) => `<button class="btn pick" value="${i}"><span class="mono">${esc(g.track.slice(0, -5))}<b>${esc(g.track.slice(-5))}</b></span>
+        <small>${g.items.map((it) => `${itemTitle(it)}${it.recipient ? ` · ${esc(it.recipient)}` : ''}`).join('<br>')}</small></button>`).join('')}
+      <button class="btn" value="no">Нет, не она</button>
+    </form>`;
+  sheet.onclose = () => {
+    const v = sheet.returnValue;
+    if (!scan) return;
+    if (v !== '' && v !== 'no') handleCodes([groups[Number(v)].track], 'photo');
+    else if (strict.length) handleCodes(strict, 'photo');
+  };
+  sheet.returnValue = '';
+  sheet.showModal();
+}
 
 // «Ввести номер»: хватит последних 4–5 цифр трека. Подходящие посылки этой закупки — кнопками,
 // одна подходящая отмечается сразу по «Отметить». Номер целиком работает, как раньше.

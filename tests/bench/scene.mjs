@@ -94,16 +94,19 @@ function gaussBlur(img, w, h, sigma) {
  *      fold — складка поперёк штрихов (0..1), glare — блик (0..1), contrast — контраст печати (0..1),
  *      noise — шум (0..1 яркости) }
  */
-export function renderFrame(label, p, rand, scale = 1, band = [0, 1]) {
+// jitter — следующий кадр того же видео: та же наклейка и порча (тот же rand), рука сдвинулась на dx, dy px
+// и повернулась на dAngle°, свой шум датчика (noise — отдельный генератор).
+export function renderFrame(label, p, rand, scale = 1, band = [0, 1], jitter = {}) {
   const w = 1080 * scale;
   const h = 1920 * scale;
   const m = p.module * scale; // px на модуль
-  const a = (p.angle * Math.PI) / 180;
+  const a = ((p.angle + (jitter.dAngle || 0)) * Math.PI) / 180;
   const cos = Math.cos(a);
   const sin = Math.sin(a);
   // Центр наклейки — в рамке прицела (22–48 % высоты экрана), чуть со сдвигом.
-  const cx = w * (0.5 + (rand() - 0.5) * 0.1);
-  const cy = h * (0.35 + (rand() - 0.5) * 0.06);
+  const cx = w * (0.5 + (rand() - 0.5) * 0.1) + (jitter.dx || 0) * scale;
+  const cy = h * (0.35 + (rand() - 0.5) * 0.06) + (jitter.dy || 0) * scale;
+  const noiseRand = jitter.noise || rand;
   // Мятость: несколько синусоид смещения по u (меняют ширину модулей вдоль строки и изгибают штрихи).
   const waves = Array.from({ length: 4 }, () => ({
     fu: (0.02 + rand() * 0.08) * Math.PI * 2 / 6,
@@ -162,7 +165,7 @@ export function renderFrame(label, p, rand, scale = 1, band = [0, 1]) {
   const out = new Uint8ClampedArray(w * h * 4);
   for (let i = 0; i < w * h; i++) {
     // Шум датчика (приблизительно нормальный) и насыщение.
-    const n = (rand() + rand() + rand() - 1.5) * p.noise;
+    const n = (noiseRand() + noiseRand() + noiseRand() - 1.5) * p.noise;
     const g = Math.round(Math.min(1, Math.max(0, blurred[i] + n)) * 255);
     out[i * 4] = g;
     out[i * 4 + 1] = g;

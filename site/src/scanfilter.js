@@ -5,14 +5,34 @@
 //   (на одной наклейке бывает несколько кодов: трек, номер заказа и т. п.).
 // - Кадр «слабого» прохода (weak) даёт только совпадения с треками; новых красных он не создаёт,
 //   но глушит уже замеченные чужие коды той же наклейки, если в нём есть трек.
+// - Слабое чтение может ошибиться в паре цифр так, что контрольная сумма Code128 сойдётся
+//   (на стенде: YT7920679085750 прочитан как YT4920679225750). Поэтому трек из слабого кадра
+//   засчитывается, только когда тот же код прочитан слабым проходом ещё в одном кадре: не дальше confirmMs
+//   или не дальше confirmFrames кадров (два круга проходов — если телефон разбирает кадры медленно).
+//   Строгое чтение срабатывает с первого кадра, как раньше.
 import { isTrackLikeCode } from './match.js';
 import { normalizeTrack } from './parse.js';
 
 export class ScanFilter {
-  constructor({ holdMs = 1500, unknownDelayMs = 700 } = {}) {
+  constructor({ holdMs = 1500, unknownDelayMs = 700, confirmMs = 1500, confirmFrames = 10 } = {}) {
     this.holdMs = holdMs;
     this.unknownDelayMs = unknownDelayMs;
+    this.confirmMs = confirmMs;
+    this.confirmFrames = confirmFrames;
+    this.frame = 0; // номер кадра (вызова feed)
     this.seen = new Map(); // ключ → { first, last, fired }
+    this.weakSeen = new Map(); // код слабого кадра → { at, frame } последнего чтения
+  }
+
+  // Слабый код подтверждён, если тот же код уже был в другом слабом кадре недавно (по времени или по кадрам).
+  confirmWeak(code, now) {
+    const prev = this.weakSeen.get(code);
+    this.weakSeen.set(code, { at: now, frame: this.frame });
+    return Boolean(prev) && prev.frame !== this.frame && this.recent(prev, now);
+  }
+
+  recent(prev, now) {
+    return now - prev.at <= this.confirmMs || this.frame - prev.frame <= this.confirmFrames;
   }
 
   /**
@@ -28,6 +48,10 @@ export class ScanFilter {
     for (const [key, entry] of this.seen) {
       if (now - entry.last > this.holdMs) this.seen.delete(key);
     }
+    this.frame++;
+    for (const [code, prev] of this.weakSeen) {
+      if (!this.recent(prev, now)) this.weakSeen.delete(code);
+    }
 
     const frame = new Map(); // ключ → { code, track, entry }
     for (const raw of codes) {
@@ -37,6 +61,8 @@ export class ScanFilter {
       const key = track ? `T:${track}` : `C:${code}`;
       if (frame.has(key)) continue;
       if (weak && !track && !this.seen.has(key)) continue;
+      // Неподтверждённый слабый трек не учитывается вовсе: ни события, ни «той же наклейки».
+      if (weak && track && !this.seen.get(key)?.fired && !this.confirmWeak(code, now)) continue;
       let entry = this.seen.get(key);
       if (!entry) {
         entry = { first: now, last: now, fired: false, red: false };
